@@ -1,0 +1,251 @@
+package com.example.vr180player
+
+import android.graphics.SurfaceTexture
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.ShortBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.atan2
+import kotlin.math.tan
+
+/** Draws a side-by-side VR180 video on the inside of a hemisphere. */
+class VrRenderer(
+    private val pixelsPerMm: Float,
+    private val onSurfaceReady: (Surface) -> Unit,
+) : GLSurfaceView.Renderer {
+
+    /** false: one full-screen view (left eye). true: two views for a cardboard viewer. */
+    @Volatile
+    var stereo = false
+
+    @Volatile
+    var lensSettings = LensSettings()
+
+    private val headMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private var yawOffset = 0f
+    private var recenterPending = true
+
+    private val head = FloatArray(16)
+    private val view = FloatArray(16)
+    private val inverse = FloatArray(16)
+    private val cameraToModel = FloatArray(9)
+    private val texMatrix = FloatArray(16)
+
+    private var program = 0
+    private var textureId = 0
+    private var surfaceTexture: SurfaceTexture? = null
+    @Volatile
+    private var frameAvailable = false
+    private var width = 1
+    private var height = 1
+
+    private lateinit var vertices: FloatBuffer
+    private lateinit var indices: ShortBuffer
+    private var indexCount = 0
+
+    /** Row-major device-to-world matrix, already remapped to screen axes. */
+    fun setHeadRotation(rotation: FloatArray) = synchronized(headMatrix) {
+        rotation.copyInto(headMatrix)
+        if (recenterPending) {
+            // Compass heading of the direction the back of the phone points at.
+            yawOffset = Math.toDegrees(atan2(-rotation[2], -rotation[6]).toDouble()).toFloat()
+            recenterPending = false
+        }
+    }
+
+    /** Makes the current viewing direction the centre of the video. */
+    fun recenter() = synchronized(headMatrix) { recenterPending = true }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        program = createProgram()
+        buildGrid()
+
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        textureId = ids[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+        val target = GLES11Ext.GL_TEXTURE_EXTERNAL_OES
+        GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        surfaceTexture?.release()
+        val texture = SurfaceTexture(textureId)
+        texture.setOnFrameAvailableListener { frameAvailable = true }
+        surfaceTexture = texture
+        Matrix.setIdentityM(texMatrix, 0)
+        onSurfaceReady(Surface(texture))
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
+        width = w
+        height = h
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        val texture = surfaceTexture ?: return
+        if (frameAvailable) {
+            frameAvailable = false
+            texture.updateTexImage()
+            texture.getTransformMatrix(texMatrix)
+        }
+
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        val yaw: Float
+        synchronized(headMatrix) {
+            headMatrix.copyInto(head)
+            yaw = yawOffset
+        }
+        // A row-major rotation read as column-major is its inverse: world-to-screen.
+        head.copyInto(view)
+        Matrix.rotateM(view, 0, -yaw, 0f, 0f, 1f)
+        Matrix.rotateM(view, 0, 90f, 1f, 0f, 0f) // GL is y-up, the sensor world is z-up
+        Matrix.transposeM(inverse, 0, view, 0)
+        for (column in 0..2) inverse.copyInto(cameraToModel, column * 3, column * 4, column * 4 + 3)
+
+        if (stereo) {
+            val lens = lensSettings
+            val half = width / 2
+            val screenToLensPx = SCREEN_TO_LENS_MM * pixelsPerMm / lens.zoom
+            // Each picture is centred behind its lens, not in the middle of its half of the screen.
+            val offsetPx = INTER_LENS_MM * lens.spacing * pixelsPerMm / 2
+            drawEye(0, half, half - offsetPx, 1f / screenToLensPx, lens.distortion, 0f)
+            drawEye(half, width - half, offsetPx, 1f / screenToLensPx, lens.distortion, 0.5f)
+        } else {
+            val scale = 2f * tan(Math.toRadians(MONO_FOV_Y / 2.0)).toFloat() / height
+            drawEye(0, width, width / 2f, scale, 0f, 0f)
+        }
+    }
+
+    /** [centerX] and [tanPerPixel] describe where this eye looks straight ahead and how wide it sees. */
+    private fun drawEye(x: Int, eyeWidth: Int, centerX: Float, tanPerPixel: Float, distortion: Float, uOffset: Float) {
+        GLES20.glViewport(x, 0, eyeWidth, height)
+        GLES20.glUseProgram(program)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+        GLES20.glUniformMatrix3fv(uniform("uCameraToModel"), 1, false, cameraToModel, 0)
+        GLES20.glUniformMatrix4fv(uniform("uTexMatrix"), 1, false, texMatrix, 0)
+        GLES20.glUniform2f(uniform("uSize"), eyeWidth.toFloat(), height.toFloat())
+        GLES20.glUniform2f(uniform("uCenter"), centerX, height / 2f)
+        GLES20.glUniform1f(uniform("uScale"), tanPerPixel)
+        GLES20.glUniform2f(uniform("uK"), K1 * distortion, K2 * distortion)
+        GLES20.glUniform1f(uniform("uOffset"), uOffset)
+
+        val position = GLES20.glGetAttribLocation(program, "aPosition")
+        GLES20.glEnableVertexAttribArray(position)
+        GLES20.glVertexAttribPointer(position, 2, GLES20.GL_FLOAT, false, 0, vertices)
+        GLES20.glDrawElements(GLES20.GL_TRIANGLES, indexCount, GLES20.GL_UNSIGNED_SHORT, indices)
+    }
+
+    private fun uniform(name: String) = GLES20.glGetUniformLocation(program, name)
+
+    private fun buildGrid() {
+        val data = FloatArray((SEGMENTS + 1) * (SEGMENTS + 1) * 2)
+        var i = 0
+        for (row in 0..SEGMENTS) {
+            for (col in 0..SEGMENTS) {
+                data[i++] = col * 2f / SEGMENTS - 1f
+                data[i++] = row * 2f / SEGMENTS - 1f
+            }
+        }
+        val order = ShortArray(SEGMENTS * SEGMENTS * 6)
+        var k = 0
+        for (row in 0 until SEGMENTS) {
+            for (col in 0 until SEGMENTS) {
+                val a = row * (SEGMENTS + 1) + col
+                val b = a + SEGMENTS + 1
+                for (n in intArrayOf(a, a + 1, b, b, a + 1, b + 1)) order[k++] = n.toShort()
+            }
+        }
+        indexCount = order.size
+        vertices = ByteBuffer.allocateDirect(data.size * 4).order(ByteOrder.nativeOrder())
+            .asFloatBuffer().put(data)
+        vertices.position(0)
+        indices = ByteBuffer.allocateDirect(order.size * 2).order(ByteOrder.nativeOrder())
+            .asShortBuffer().put(order)
+        indices.position(0)
+    }
+
+    private fun createProgram(): Int {
+        // Vertex: where does the eye look when it sees this point of the screen (through the lens)?
+        val vertex = """
+            uniform mat3 uCameraToModel;
+            uniform vec2 uSize;
+            uniform vec2 uCenter;
+            uniform float uScale;
+            uniform vec2 uK;
+            attribute vec2 aPosition;
+            varying vec3 vDirection;
+            void main() {
+                gl_Position = vec4(aPosition, 0.0, 1.0);
+                vec2 p = ((aPosition * 0.5 + 0.5) * uSize - uCenter) * uScale;
+                float r2 = dot(p, p);
+                p *= 1.0 + uK.x * r2 + uK.y * r2 * r2;
+                vDirection = uCameraToModel * vec3(p, -1.0);
+            }
+        """
+        // Fragment: equirectangular 180x180, so longitude and latitude map linearly to the picture.
+        val fragment = """
+            #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
+            precision mediump float;
+            #endif
+            uniform samplerExternalOES uTexture;
+            uniform mat4 uTexMatrix;
+            uniform float uOffset;
+            varying vec3 vDirection;
+            void main() {
+                vec3 d = normalize(vDirection);
+                float u = atan(d.x, -d.z) / 3.14159265 + 0.5;
+                float v = asin(clamp(d.y, -1.0, 1.0)) / 3.14159265 + 0.5;
+                if (u < 0.0 || u > 1.0) {
+                    gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                } else {
+                    vec2 uv = (uTexMatrix * vec4(u * 0.5 + uOffset, v, 0.0, 1.0)).xy;
+                    gl_FragColor = texture2D(uTexture, uv);
+                }
+            }
+        """
+        val id = GLES20.glCreateProgram()
+        GLES20.glAttachShader(id, compile(GLES20.GL_VERTEX_SHADER, vertex))
+        GLES20.glAttachShader(id, compile(GLES20.GL_FRAGMENT_SHADER, fragment))
+        GLES20.glLinkProgram(id)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(id, GLES20.GL_LINK_STATUS, status, 0)
+        check(status[0] != 0) { GLES20.glGetProgramInfoLog(id) }
+        return id
+    }
+
+    private fun compile(type: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, source.trimIndent())
+        GLES20.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+        check(status[0] != 0) { GLES20.glGetShaderInfoLog(shader) }
+        return shader
+    }
+
+    private companion object {
+        const val SEGMENTS = 48
+        const val MONO_FOV_Y = 75.0
+
+        // Google Cardboard 2 viewer profile.
+        const val SCREEN_TO_LENS_MM = 39f
+        const val INTER_LENS_MM = 64f
+        const val K1 = 0.34f
+        const val K2 = 0.55f
+    }
+}
