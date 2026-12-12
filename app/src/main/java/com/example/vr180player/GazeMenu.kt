@@ -16,6 +16,7 @@ enum class GazeAction(val label: String, val repeats: Boolean = false) {
     BACK("« 10 giây", true), PLAY("Phát"), FORWARD("10 giây »", true), CENTER("Căn giữa"),
     CURVE_LESS("Cong −", true), CURVE_MORE("Cong +", true), CLOSER("Gần nhau", true), APART("Xa nhau", true),
     SMALLER("Thu nhỏ", true), BIGGER("Phóng to", true), RESET("Mặc định"), EXIT("Thoát 2 mắt"),
+    DEPTH_LESS("Đẩy xa", true), DEPTH_MORE("Kéo gần", true), FLAT("Xem 2D"),
 
     /** The keyboard / X icon under the panel; handled by the menu itself. */
     MENU(""),
@@ -32,6 +33,9 @@ class GazeMenu {
 
     @Volatile
     var timeLabel = ""
+
+    @Volatile
+    var flat = false
 
     var visible = false
         private set
@@ -160,7 +164,7 @@ class GazeMenu {
 
     /** Repaints [bitmap] if anything on it changed; true when it did. */
     fun redraw(): Boolean {
-        val state = "$open|$hovered|$playing|$timeLabel"
+        val state = "$open|$hovered|$playing|$flat|$timeLabel"
         if (state == drawn) return false
         drawn = state
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
@@ -175,7 +179,11 @@ class GazeMenu {
             val box = bounds(action)
             drawBack(action, box)
             paint.textSize = 40f
-            val label = if (action == GazeAction.PLAY && playing) "Tạm dừng" else action.label
+            val label = when {
+                action == GazeAction.PLAY && playing -> "Tạm dừng"
+                action == GazeAction.FLAT && flat -> "Xem 3D"
+                else -> action.label
+            }
             canvas.drawText(label, box.centerX(), box.centerY() + 14f, paint)
         }
         return true

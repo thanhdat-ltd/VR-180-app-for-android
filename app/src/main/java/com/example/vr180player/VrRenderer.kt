@@ -35,6 +35,10 @@ class VrRenderer(
     @Volatile
     var lensSettings = LensSettings()
 
+    /** Where the middle of the physical screen is, in surface pixels; 0 while unknown. */
+    @Volatile
+    var screenCenterX = 0f
+
     private val headMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private var yawOffset = 0f
     private var recenterPending = true
@@ -137,21 +141,39 @@ class VrRenderer(
                 GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, menu.bitmap, 0)
             }
             val lens = lensSettings
-            val half = width / 2
+            // The lenses are centred on the phone, which is not always the middle of the surface.
+            val middle = screenCenterX.takeIf { it > 0f }?.toInt() ?: (width / 2)
             val screenToLensPx = SCREEN_TO_LENS_MM * pixelsPerMm / lens.zoom
-            // Each picture is centred behind its lens, not in the middle of its half of the screen.
+            // Each picture is centred behind its lens, so distant things need no eye turning.
             val offsetPx = INTER_LENS_MM * lens.spacing * pixelsPerMm / 2
-            drawEye(0, half, half - offsetPx, 1f / screenToLensPx, lens.distortion, 0f)
-            drawEye(half, width - half, offsetPx, 1f / screenToLensPx, lens.distortion, 0.5f)
+            // Both eyes get the same frame, symmetric about the picture centre, with a black
+            // gap between them. Unequal edges left and right are tiring to look at.
+            val frameX = minOf(offsetPx, middle - offsetPx, width - middle - offsetPx) - width * FRAME_MARGIN
+            val frameY = height * FRAME_HEIGHT / 2
+            val shift = tan(Math.toRadians(lens.depth / 2.0)).toFloat()
+            val rightPicture = if (lens.flat) 0f else 0.5f
+            drawEye(0, middle, middle - offsetPx, 1f / screenToLensPx, lens.distortion, 0f, frameX, frameY, shift)
+            drawEye(middle, width - middle, offsetPx, 1f / screenToLensPx, lens.distortion, rightPicture, frameX, frameY, -shift)
         } else {
             menu.hide()
             val scale = 2f * tan(Math.toRadians(MONO_FOV_Y / 2.0)).toFloat() / height
-            drawEye(0, width, width / 2f, scale, 0f, 0f)
+            drawEye(0, width, width / 2f, scale, 0f, 0f, width.toFloat(), height.toFloat())
         }
     }
 
-    /** [centerX] and [tanPerPixel] describe where this eye looks straight ahead and how wide it sees. */
-    private fun drawEye(x: Int, eyeWidth: Int, centerX: Float, tanPerPixel: Float, distortion: Float, uOffset: Float) {
+    /**
+     * [centerX] and [tanPerPixel] describe where this eye looks straight ahead and how wide it sees.
+     * [frameX] and [frameY] are the half size in pixels of the picture frame, measured at the middle
+     * of its sides; the lens correction pulls the corners in, giving the usual cardboard outline.
+     */
+    private fun drawEye(
+        x: Int, eyeWidth: Int, centerX: Float, tanPerPixel: Float, distortion: Float, uOffset: Float,
+        frameX: Float, frameY: Float, shift: Float = 0f,
+    ) {
+        fun seen(pixels: Float): Float {
+            val r = pixels * tanPerPixel
+            return r * (1f + K1 * distortion * r * r + K2 * distortion * r * r * r * r)
+        }
         GLES20.glViewport(x, 0, eyeWidth, height)
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -163,6 +185,8 @@ class VrRenderer(
         GLES20.glUniform1f(uniform("uScale"), tanPerPixel)
         GLES20.glUniform2f(uniform("uK"), K1 * distortion, K2 * distortion)
         GLES20.glUniform1f(uniform("uOffset"), uOffset)
+        GLES20.glUniform1f(uniform("uShift"), shift)
+        GLES20.glUniform2f(uniform("uFrame"), seen(frameX), seen(frameY))
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, menuTextureId)
@@ -216,17 +240,20 @@ class VrRenderer(
             uniform vec2 uCenter;
             uniform float uScale;
             uniform vec2 uK;
+            uniform float uShift;
             attribute vec2 aPosition;
             varying vec3 vDirection;
             varying vec3 vMenuDirection;
             varying vec2 vScreen;
+            varying vec2 vRay;
             void main() {
                 gl_Position = vec4(aPosition, 0.0, 1.0);
                 vScreen = (aPosition * 0.5 + 0.5) * uSize - uCenter;
                 vec2 p = vScreen * uScale;
                 float r2 = dot(p, p);
                 p *= 1.0 + uK.x * r2 + uK.y * r2 * r2;
-                vDirection = uCameraToModel * vec3(p, -1.0);
+                vRay = p;
+                vDirection = uCameraToModel * vec3(p.x + uShift, p.y, -1.0);
                 vMenuDirection = uCameraToMenu * vec3(p, -1.0);
             }
         """
@@ -245,6 +272,8 @@ class VrRenderer(
             uniform float uMenuOn;
             uniform float uProgress;
             uniform vec2 uMenuHalf;
+            uniform vec2 uFrame;
+            varying vec2 vRay;
             varying vec3 vDirection;
             varying vec3 vMenuDirection;
             varying vec2 vScreen;
@@ -274,6 +303,9 @@ class VrRenderer(
                         if (turn < uProgress) color = vec3(1.0);
                     }
                 }
+                if (abs(vRay.x) > uFrame.x || abs(vRay.y) > uFrame.y) {
+                    color = vec3(0.0);
+                }
                 gl_FragColor = vec4(color, 1.0);
             }
         """
@@ -301,9 +333,14 @@ class VrRenderer(
         const val SEGMENTS = 48
         const val MONO_FOV_Y = 75.0
 
+        const val INTER_LENS_MM = 64f
+
+        // Picture frame: black margin beside it (share of screen width) and its height (share of screen).
+        const val FRAME_MARGIN = 0.013f
+        const val FRAME_HEIGHT = 0.946f
+
         // Google Cardboard 2 viewer profile.
         const val SCREEN_TO_LENS_MM = 39f
-        const val INTER_LENS_MM = 64f
         const val K1 = 0.34f
         const val K2 = 0.55f
     }

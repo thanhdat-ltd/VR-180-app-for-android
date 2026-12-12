@@ -17,6 +17,12 @@ Xem video VR180 dạng 2 màn hình trái/phải (side-by-side) trên điện th
 3. Nhìn vào một nút 2 giây để bấm. Các nút tua và chỉnh kính tự bấm lặp khi còn nhìn.
 4. Nhìn vào dấu X để đóng bảng.
 
+## Nếu xem bị mỏi hoặc đau mắt
+
+- **Xem 2D**: hai mắt xem cùng một hình, dễ chịu nhất với video quay rất gần.
+- **Đẩy xa** / **Kéo gần**: giữ 3D nhưng đổi cảm giác vật ở xa hay gần.
+- **Gần nhau** / **Xa nhau**: chỉnh khoảng cách hai hình cho khớp với kính.
+
 Yêu cầu Android 11 trở lên và cảm biến con quay hồi chuyển.
 
 ## Build

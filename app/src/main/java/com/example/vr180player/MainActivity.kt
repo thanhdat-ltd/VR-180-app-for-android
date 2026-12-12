@@ -60,6 +60,7 @@ class MainActivity : Activity(), SensorEventListener {
             if (!seeking && duration > 0) seekBar.progress = (position * seekBar.max / duration).toInt()
             timeText.text = "${formatTime(position)} / ${formatTime(duration)}"
             renderer.menu.timeLabel = timeText.text.toString()
+            updateScreenCenter()
             handler.postDelayed(this, 500)
         }
     }
@@ -106,6 +107,7 @@ class MainActivity : Activity(), SensorEventListener {
         }
 
         renderer.lensSettings = loadLens()
+        renderer.menu.flat = renderer.lensSettings.flat
         controls = buildControls()
         val root = FrameLayout(this)
         root.addView(glView)
@@ -215,6 +217,9 @@ class MainActivity : Activity(), SensorEventListener {
             GazeAction.BIGGER -> changeLens { it.copy(zoom = (it.zoom + 0.05f).coerceAtMost(1.6f)) }
             GazeAction.RESET -> changeLens { LensSettings() }
             GazeAction.MENU -> Unit
+            GazeAction.DEPTH_LESS -> changeLens { it.copy(depth = (it.depth + 1f).coerceAtMost(10f)) }
+            GazeAction.DEPTH_MORE -> changeLens { it.copy(depth = (it.depth - 1f).coerceAtLeast(-6f)) }
+            GazeAction.FLAT -> changeLens { it.copy(flat = !it.flat) }
             GazeAction.EXIT -> {
                 setStereo(false)
                 controls.visibility = View.VISIBLE
@@ -243,22 +248,34 @@ class MainActivity : Activity(), SensorEventListener {
         if (on) controls.visibility = View.GONE
     }
 
+    /** The camera cutout can keep the video view off one end of the screen. */
+    private fun updateScreenCenter() {
+        val position = IntArray(2)
+        glView.getLocationOnScreen(position)
+        renderer.screenCenterX = windowManager.maximumWindowMetrics.bounds.width() / 2f - position[0]
+    }
+
     private fun changeLens(update: (LensSettings) -> LensSettings) {
         val lens = update(renderer.lensSettings)
         renderer.lensSettings = lens
         getPreferences(MODE_PRIVATE).edit()
-            .putFloat("distortion", lens.distortion)
-            .putFloat("spacing", lens.spacing)
-            .putFloat("zoom", lens.zoom)
+            .putFloat("lens_distortion", lens.distortion)
+            .putFloat("lens_spacing", lens.spacing)
+            .putFloat("lens_zoom", lens.zoom)
+            .putFloat("lens_depth", lens.depth)
+            .putBoolean("lens_flat", lens.flat)
             .apply()
+        renderer.menu.flat = lens.flat
     }
 
     private fun loadLens(): LensSettings {
         val saved = getPreferences(MODE_PRIVATE)
         return LensSettings(
-            distortion = saved.getFloat("distortion", 1f),
-            spacing = saved.getFloat("spacing", 1f),
-            zoom = saved.getFloat("zoom", 1f),
+            distortion = saved.getFloat("lens_distortion", 1f),
+            spacing = saved.getFloat("lens_spacing", 1f),
+            zoom = saved.getFloat("lens_zoom", 1f),
+            depth = saved.getFloat("lens_depth", 0f),
+            flat = saved.getBoolean("lens_flat", false),
         )
     }
 
