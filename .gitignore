@@ -5,3 +5,4 @@ local.properties
 *.mp4
 tools/ffmpeg.exe
 .kotlin/
+*.apk

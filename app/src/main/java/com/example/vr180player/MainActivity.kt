@@ -41,6 +41,7 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var renderer: VrRenderer
     private lateinit var controls: LinearLayout
     private lateinit var lensRow: LinearLayout
+    private lateinit var stereoButton: Button
     private lateinit var playButton: Button
     private lateinit var seekBar: SeekBar
     private lateinit var timeText: TextView
@@ -58,6 +59,7 @@ class MainActivity : Activity(), SensorEventListener {
             val position = player.currentPosition
             if (!seeking && duration > 0) seekBar.progress = (position * seekBar.max / duration).toInt()
             timeText.text = "${formatTime(position)} / ${formatTime(duration)}"
+            renderer.menu.timeLabel = timeText.text.toString()
             handler.postDelayed(this, 500)
         }
     }
@@ -80,17 +82,22 @@ class MainActivity : Activity(), SensorEventListener {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playButton.text = if (isPlaying) "Tạm dừng" else "Phát"
+                renderer.menu.playing = isPlaying
             }
         })
 
         val metrics = resources.displayMetrics
-        renderer = VrRenderer((metrics.xdpi + metrics.ydpi) / 2 / 25.4f) { surface ->
-            runOnUiThread {
-                player.setVideoSurface(surface)
-                videoSurface?.release()
-                videoSurface = surface
-            }
-        }
+        renderer = VrRenderer(
+            pixelsPerMm = (metrics.xdpi + metrics.ydpi) / 2 / 25.4f,
+            onSurfaceReady = { surface ->
+                runOnUiThread {
+                    player.setVideoSurface(surface)
+                    videoSurface?.release()
+                    videoSurface = surface
+                }
+            },
+            onGazeAction = { action -> runOnUiThread { perform(action) } },
+        )
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(2)
             preserveEGLContextOnPause = true
@@ -141,14 +148,8 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun buildControls(): LinearLayout {
-        playButton = button("Phát") { if (player.isPlaying) player.pause() else player.play() }
-        val stereoButton = button("2 mắt") {}
-        stereoButton.setOnClickListener {
-            renderer.stereo = !renderer.stereo
-            stereoButton.text = if (renderer.stereo) "1 mắt" else "2 mắt"
-            lensRow.visibility = if (renderer.stereo) View.VISIBLE else View.GONE
-            if (renderer.stereo) controls.visibility = View.GONE
-        }
+        playButton = button("Phát") { togglePlay() }
+        stereoButton = button("2 mắt") { setStereo(!renderer.stereo) }
         timeText = TextView(this).apply {
             setTextColor(Color.WHITE)
             setPadding(24, 0, 24, 0)
@@ -189,27 +190,67 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     /** Fine tuning for the viewer, shown only in two-eye mode. */
-    private fun buildLensRow(): LinearLayout {
-        fun change(update: (LensSettings) -> LensSettings) {
-            val lens = update(renderer.lensSettings)
-            renderer.lensSettings = lens
-            getPreferences(MODE_PRIVATE).edit()
-                .putFloat("distortion", lens.distortion)
-                .putFloat("spacing", lens.spacing)
-                .putFloat("zoom", lens.zoom)
-                .apply()
+    private fun buildLensRow() = LinearLayout(this).apply {
+        gravity = Gravity.CENTER
+        visibility = View.GONE
+        val adjustments = listOf(
+            GazeAction.CURVE_LESS, GazeAction.CURVE_MORE, GazeAction.CLOSER, GazeAction.APART,
+            GazeAction.SMALLER, GazeAction.BIGGER, GazeAction.RESET,
+        )
+        for (action in adjustments) addView(button(action.label) { perform(action) })
+    }
+
+    /** What the buttons do, whether tapped on the screen or looked at through the viewer. */
+    private fun perform(action: GazeAction) {
+        when (action) {
+            GazeAction.BACK -> skip(-SKIP_MS)
+            GazeAction.PLAY -> togglePlay()
+            GazeAction.FORWARD -> skip(SKIP_MS)
+            GazeAction.CENTER -> renderer.recenter()
+            GazeAction.CURVE_LESS -> changeLens { it.copy(distortion = (it.distortion - 0.1f).coerceAtLeast(0f)) }
+            GazeAction.CURVE_MORE -> changeLens { it.copy(distortion = (it.distortion + 0.1f).coerceAtMost(2f)) }
+            GazeAction.CLOSER -> changeLens { it.copy(spacing = (it.spacing - 0.02f).coerceAtLeast(0.7f)) }
+            GazeAction.APART -> changeLens { it.copy(spacing = (it.spacing + 0.02f).coerceAtMost(1.3f)) }
+            GazeAction.SMALLER -> changeLens { it.copy(zoom = (it.zoom - 0.05f).coerceAtLeast(0.6f)) }
+            GazeAction.BIGGER -> changeLens { it.copy(zoom = (it.zoom + 0.05f).coerceAtMost(1.6f)) }
+            GazeAction.RESET -> changeLens { LensSettings() }
+            GazeAction.MENU -> Unit
+            GazeAction.EXIT -> {
+                setStereo(false)
+                controls.visibility = View.VISIBLE
+            }
         }
-        return LinearLayout(this).apply {
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            addView(button("Cong −") { change { it.copy(distortion = (it.distortion - 0.1f).coerceAtLeast(0f)) } })
-            addView(button("Cong +") { change { it.copy(distortion = (it.distortion + 0.1f).coerceAtMost(2f)) } })
-            addView(button("Hình gần nhau") { change { it.copy(spacing = (it.spacing - 0.02f).coerceAtLeast(0.7f)) } })
-            addView(button("Hình xa nhau") { change { it.copy(spacing = (it.spacing + 0.02f).coerceAtMost(1.3f)) } })
-            addView(button("Thu nhỏ") { change { it.copy(zoom = (it.zoom - 0.05f).coerceAtLeast(0.6f)) } })
-            addView(button("Phóng to") { change { it.copy(zoom = (it.zoom + 0.05f).coerceAtMost(1.6f)) } })
-            addView(button("Mặc định") { change { LensSettings() } })
+    }
+
+    private fun togglePlay() {
+        if (player.isPlaying) {
+            player.pause()
+        } else {
+            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+            player.play()
         }
+    }
+
+    private fun skip(millis: Long) {
+        val end = player.duration
+        if (end > 0) player.seekTo((player.currentPosition + millis).coerceIn(0, end))
+    }
+
+    private fun setStereo(on: Boolean) {
+        renderer.stereo = on
+        stereoButton.text = if (on) "1 mắt" else "2 mắt"
+        lensRow.visibility = if (on) View.VISIBLE else View.GONE
+        if (on) controls.visibility = View.GONE
+    }
+
+    private fun changeLens(update: (LensSettings) -> LensSettings) {
+        val lens = update(renderer.lensSettings)
+        renderer.lensSettings = lens
+        getPreferences(MODE_PRIVATE).edit()
+            .putFloat("distortion", lens.distortion)
+            .putFloat("spacing", lens.spacing)
+            .putFloat("zoom", lens.zoom)
+            .apply()
     }
 
     private fun loadLens(): LensSettings {
@@ -306,5 +347,6 @@ class MainActivity : Activity(), SensorEventListener {
 
     private companion object {
         const val PICK_VIDEO = 1
+        const val SKIP_MS = 10_000L
     }
 }

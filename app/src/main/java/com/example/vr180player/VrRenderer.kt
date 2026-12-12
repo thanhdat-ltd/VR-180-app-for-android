@@ -4,7 +4,9 @@ import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
 import android.opengl.Matrix
+import android.os.SystemClock
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -19,7 +21,12 @@ import kotlin.math.tan
 class VrRenderer(
     private val pixelsPerMm: Float,
     private val onSurfaceReady: (Surface) -> Unit,
+    private val onGazeAction: (GazeAction) -> Unit,
 ) : GLSurfaceView.Renderer {
+
+    /** Buttons operated by looking at them, in two-eye mode. */
+    val menu = GazeMenu()
+    private var menuTextureId = 0
 
     /** false: one full-screen view (left eye). true: two views for a cardboard viewer. */
     @Volatile
@@ -77,6 +84,15 @@ class VrRenderer(
         GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(target, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
+        GLES20.glGenTextures(1, ids, 0)
+        menuTextureId = ids[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, menuTextureId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        menu.invalidate()
+
         surfaceTexture?.release()
         val texture = SurfaceTexture(textureId)
         texture.setOnFrameAvailableListener { frameAvailable = true }
@@ -114,6 +130,12 @@ class VrRenderer(
         for (column in 0..2) inverse.copyInto(cameraToModel, column * 3, column * 4, column * 4 + 3)
 
         if (stereo) {
+            menu.update(head, SystemClock.uptimeMillis())?.let(onGazeAction)
+            if (menu.visible && menu.redraw()) {
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, menuTextureId)
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, menu.bitmap, 0)
+            }
             val lens = lensSettings
             val half = width / 2
             val screenToLensPx = SCREEN_TO_LENS_MM * pixelsPerMm / lens.zoom
@@ -122,6 +144,7 @@ class VrRenderer(
             drawEye(0, half, half - offsetPx, 1f / screenToLensPx, lens.distortion, 0f)
             drawEye(half, width - half, offsetPx, 1f / screenToLensPx, lens.distortion, 0.5f)
         } else {
+            menu.hide()
             val scale = 2f * tan(Math.toRadians(MONO_FOV_Y / 2.0)).toFloat() / height
             drawEye(0, width, width / 2f, scale, 0f, 0f)
         }
@@ -140,6 +163,14 @@ class VrRenderer(
         GLES20.glUniform1f(uniform("uScale"), tanPerPixel)
         GLES20.glUniform2f(uniform("uK"), K1 * distortion, K2 * distortion)
         GLES20.glUniform1f(uniform("uOffset"), uOffset)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, menuTextureId)
+        GLES20.glUniform1i(uniform("uMenu"), 1)
+        GLES20.glUniform1f(uniform("uMenuOn"), if (menu.visible) 1f else 0f)
+        GLES20.glUniform1f(uniform("uProgress"), menu.progress)
+        GLES20.glUniform2f(uniform("uMenuHalf"), GazeMenu.HALF_WIDTH, GazeMenu.HALF_HEIGHT)
+        GLES20.glUniformMatrix3fv(uniform("uCameraToMenu"), 1, false, menu.cameraToMenu, 0)
 
         val position = GLES20.glGetAttribLocation(program, "aPosition")
         GLES20.glEnableVertexAttribArray(position)
@@ -180,18 +211,23 @@ class VrRenderer(
         // Vertex: where does the eye look when it sees this point of the screen (through the lens)?
         val vertex = """
             uniform mat3 uCameraToModel;
+            uniform mat3 uCameraToMenu;
             uniform vec2 uSize;
             uniform vec2 uCenter;
             uniform float uScale;
             uniform vec2 uK;
             attribute vec2 aPosition;
             varying vec3 vDirection;
+            varying vec3 vMenuDirection;
+            varying vec2 vScreen;
             void main() {
                 gl_Position = vec4(aPosition, 0.0, 1.0);
-                vec2 p = ((aPosition * 0.5 + 0.5) * uSize - uCenter) * uScale;
+                vScreen = (aPosition * 0.5 + 0.5) * uSize - uCenter;
+                vec2 p = vScreen * uScale;
                 float r2 = dot(p, p);
                 p *= 1.0 + uK.x * r2 + uK.y * r2 * r2;
                 vDirection = uCameraToModel * vec3(p, -1.0);
+                vMenuDirection = uCameraToMenu * vec3(p, -1.0);
             }
         """
         // Fragment: equirectangular 180x180, so longitude and latitude map linearly to the picture.
@@ -205,17 +241,40 @@ class VrRenderer(
             uniform samplerExternalOES uTexture;
             uniform mat4 uTexMatrix;
             uniform float uOffset;
+            uniform sampler2D uMenu;
+            uniform float uMenuOn;
+            uniform float uProgress;
+            uniform vec2 uMenuHalf;
             varying vec3 vDirection;
+            varying vec3 vMenuDirection;
+            varying vec2 vScreen;
             void main() {
                 vec3 d = normalize(vDirection);
                 float u = atan(d.x, -d.z) / 3.14159265 + 0.5;
                 float v = asin(clamp(d.y, -1.0, 1.0)) / 3.14159265 + 0.5;
-                if (u < 0.0 || u > 1.0) {
-                    gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
-                } else {
+                vec3 color = vec3(0.0);
+                if (u >= 0.0 && u <= 1.0) {
                     vec2 uv = (uTexMatrix * vec4(u * 0.5 + uOffset, v, 0.0, 1.0)).xy;
-                    gl_FragColor = texture2D(uTexture, uv);
+                    color = texture2D(uTexture, uv).rgb;
                 }
+                if (uMenuOn > 0.5) {
+                    if (vMenuDirection.z < 0.0) {
+                        vec2 q = vMenuDirection.xy / -vMenuDirection.z / (2.0 * uMenuHalf);
+                        if (abs(q.x) < 0.5 && abs(q.y) < 0.5) {
+                            vec4 panel = texture2D(uMenu, vec2(q.x + 0.5, 0.5 - q.y));
+                            color = color * (1.0 - panel.a) + panel.rgb;
+                        }
+                    }
+                    // The pointer: a white dot, with a ring that fills up before a click.
+                    float r = length(vScreen);
+                    if (r < 4.0) {
+                        color = vec3(1.0);
+                    } else if (r > 10.0 && r < 16.0 && uProgress > 0.0) {
+                        float turn = fract(atan(vScreen.x, vScreen.y) / 6.2831853);
+                        if (turn < uProgress) color = vec3(1.0);
+                    }
+                }
+                gl_FragColor = vec4(color, 1.0);
             }
         """
         val id = GLES20.glCreateProgram()
